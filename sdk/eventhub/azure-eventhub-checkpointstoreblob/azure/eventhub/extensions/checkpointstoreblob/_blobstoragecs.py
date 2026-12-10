@@ -21,6 +21,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 UPLOAD_DATA = ""
+_COMPETING_CLAIM_ERROR_CODES = {"ConditionNotMet", "BlobAlreadyExists"}
+
+
+def _get_storage_error_code(exc: Exception) -> Optional[str]:
+    error_code = getattr(exc, "error_code", None)
+    if error_code is not None:
+        return error_code.value if hasattr(error_code, "value") else str(error_code)
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        return headers.get("x-ms-error-code")
+    return None
+
+
+def _is_competing_claim_error(exc: Exception) -> bool:
+    return isinstance(exc, (ResourceModifiedError, ResourceExistsError)) and (
+        _get_storage_error_code(exc) in _COMPETING_CLAIM_ERROR_CODES
+    )
 
 
 def _utc_to_local(utc_dt):
@@ -185,22 +203,34 @@ class BlobCheckpointStore(CheckpointStore):
             self._upload_ownership(updated_ownership, **kwargs)
             return updated_ownership
         except (ResourceModifiedError, ResourceExistsError) as exc:
-            logger.info(
-                "EventProcessor instance %r of namespace %r eventhub %r consumer group %r "
-                "lost ownership to partition %r",
+            if _is_competing_claim_error(exc):
+                logger.info(
+                    "EventProcessor instance %r of namespace %r eventhub %r consumer group %r "
+                    "lost ownership to partition %r",
+                    updated_ownership["owner_id"],
+                    updated_ownership["fully_qualified_namespace"],
+                    updated_ownership["eventhub_name"],
+                    updated_ownership["consumer_group"],
+                    updated_ownership["partition_id"],
+                )
+                raise OwnershipLostError() from exc
+            logger.warning(
+                "An exception occurred when EventProcessor instance %r claim_ownership for "
+                "namespace %r eventhub %r consumer group %r partition %r. "
+                "Exception is %r",
                 updated_ownership["owner_id"],
                 updated_ownership["fully_qualified_namespace"],
                 updated_ownership["eventhub_name"],
                 updated_ownership["consumer_group"],
                 updated_ownership["partition_id"],
+                exc,
             )
-            raise OwnershipLostError() from exc
-        except Exception as error:  # pylint:disable=broad-except
+            raise
+        except Exception as error:
             logger.warning(
                 "An exception occurred when EventProcessor instance %r claim_ownership for "
                 "namespace %r eventhub %r consumer group %r partition %r. "
-                "The ownership is now lost. Exception "
-                "is %r",
+                "Exception is %r",
                 updated_ownership["owner_id"],
                 updated_ownership["fully_qualified_namespace"],
                 updated_ownership["eventhub_name"],
@@ -208,7 +238,7 @@ class BlobCheckpointStore(CheckpointStore):
                 updated_ownership["partition_id"],
                 error,
             )
-            return updated_ownership  # Keep the ownership if an unexpected error happens
+            raise
 
     def list_ownership(
         self, fully_qualified_namespace: str, eventhub_name: str, consumer_group: str, **kwargs: Any

@@ -2,6 +2,10 @@
 
 ## 1.2.1 (Unreleased)
 
+### Bugs Fixed
+
+- Fixed `BlobCheckpointStore.claim_ownership` to surface storage errors such as `412 LeaseIdMissing` instead of silently treating non-etag failures as lost ownership. Only genuine competing-claim errors (`412 ConditionNotMet` and `BlobAlreadyExists`) skip the partition.
+
 ### Other Changes
 
 - Updated type annotations in `BlobCheckpointStore`.
